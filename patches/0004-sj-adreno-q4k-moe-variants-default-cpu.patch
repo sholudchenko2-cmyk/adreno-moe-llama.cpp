@@ -1,0 +1,240 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index a7cf59b..24ff014 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -4546,6 +4546,13 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+     std::string CL_moe_compile_opts = std::string("-cl-std=") + opencl_c_std +
+             " -cl-mad-enable "
+             " -cl-fast-relaxed-math";
++    // ★Sovereign 0004: which Q4_K expert-kernel variant to build (gemv/gemm_moe_q4_k_f32_ns.cl, SJ_Q4K_V) - the phone's
++    // own check picks the one its compiler computes right, with no new build. Digits only; default 0 (as upstream).
++    {
++        const char * v = getenv("GGML_OPENCL_SJ_Q4K_V");
++        int n = (v && v[0] >= '0' && v[0] <= '9') ? (v[0] - '0') : 0;
++        CL_moe_compile_opts += " -DSJ_Q4K_V=" + std::to_string(n);
++    }
+ 
+     // gemv_moe_q4_1_f32_ns
+     {
+@@ -8639,6 +8646,18 @@ inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ct
+         }
+     }
+ 
++    // ★Sovereign 0004 (21.10, live on Adreno 750): with 0003 the q5_0 experts are proven right on the phone (round trip
++    // and compute, 1 and 512 tokens); the Q4_K experts are still wrong (ERR 0.69 / 0.92) though their weights survive.
++    // So on A7x Q4_K experts stay on the CPU by default (no Q4_K mul_mat_id kernel otherwise - the scheduler gives them
++    // to the CPU, computed right) while the q5_0 ones run here; GGML_OPENCL_ADRENO_MOE=1 or GGML_OPENCL_ADRENO_MOE_Q4K=1
++    // turns them on for the check of the SJ_Q4K_V variants.
++    if (moe_env < 0 && tensor->type == GGML_TYPE_Q4_K && backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
++        static const bool q4k_on = [] { const char * e = getenv("GGML_OPENCL_ADRENO_MOE_Q4K"); return e && e[0] == '1'; }();
++        if (!q4k_on) {
++            return false;
++        }
++    }
++
+     int ne01 = tensor->ne[1];
+     return (((strstr(tensor->name, "ffn") != NULL) && (strstr(tensor->name, "exps") != NULL)) || (strstr(tensor->name, "as") != NULL)) && (ne01 % 32 == 0);
+ }
+diff --git a/ggml/src/ggml-opencl/kernels/gemm_moe_q4_k_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemm_moe_q4_k_f32_ns.cl
+index c9837af..76f676d 100644
+--- a/ggml/src/ggml-opencl/kernels/gemm_moe_q4_k_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemm_moe_q4_k_f32_ns.cl
+@@ -10,6 +10,23 @@
+ #define QK_K 256
+ #define K_SCALE_SIZE 12
+ 
++// ★Sovereign 0004: the same switch as gemv_moe_q4_k_f32_ns.cl (-DSJ_Q4K_V >= 1: scale/min returned by value)
++#ifndef SJ_Q4K_V
++#define SJ_Q4K_V 0
++#endif
++static inline uint sj_scale_min_k4(uint j, global const uchar * q) {
++    uint d, m;
++    if (j < 4u) {
++        d = ((uint)q[j] & 0xFFu) & 63u;
++        m = ((uint)q[j + 4u] & 0xFFu) & 63u;
++    } else {
++        uint a = (uint)q[j + 4u] & 0xFFu, b = (uint)q[j - 4u] & 0xFFu, c = (uint)q[j] & 0xFFu;
++        d = (a & 0x0Fu) | ((b >> 2) & 0x30u);
++        m = ((a >> 4) & 0x0Fu) | ((c >> 2) & 0x30u);
++    }
++    return d | (m << 8);
++}
++
+ inline void get_scale_min_k4(
+     int j,
+     global const uchar * q,
+@@ -232,11 +249,17 @@ kernel void kernel_gemm_moe_q4_k_f32_ns(
+ 
+         // Load sub-block scale and min
+         global const uchar * sc = src0_s + (expert_id * ne01 + row_idx) * scales_per_row + sb * K_SCALE_SIZE;
++#if SJ_Q4K_V >= 1
++        uint sm = sj_scale_min_k4(j, sc);
++        float scale = (float)d_val * (float)(sm & 0xFFu);
++        float minv = (float)dm_val * (float)(sm >> 8);
++#else
+         uchar sv, mn;
+         get_scale_min_k4(j, sc, &sv, &mn);
+ 
+         float scale = (float)d_val * (float)sv;
+         float minv = (float)dm_val * (float)mn;
++#endif
+ 
+         // First sub-block (16 elements)
+         uint q_sub_offset = row + ((ne01 * step) >> 3) + ((expert_id * ne00 * ne01) >> 3);
+diff --git a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl
+index 7d6e340..3c17866 100644
+--- a/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl
++++ b/ggml/src/ggml-opencl/kernels/gemv_moe_q4_k_f32_ns.cl
+@@ -22,6 +22,44 @@ inline void get_scale_min_k4(
+     }
+ }
+ 
++// ★Sovereign 0004 (21.10, live on Adreno 750): after 0003 the q5_0 experts are right on the phone, the Q4_K ones are
++// still wrong (ERR 0.69) though their weights survive the round trip - the fault is in this kernel's own math. Variants,
++// chosen by -DSJ_Q4K_V (host: GGML_OPENCL_SJ_Q4K_V) so the phone's own check can tell which construct its compiler
++// breaks, without a new build: 0 - as upstream; 1 - scale/min returned by value (no writes through a uchar* into
++// private memory, the class A6x/A7x compilers break); 2 - 1 + the 8 nibbles taken straight from the 32-bit word.
++#ifndef SJ_Q4K_V
++#define SJ_Q4K_V 0
++#endif
++static inline uint sj_scale_min_k4(uint j, global const uchar * q) {
++    uint d, m;
++    if (j < 4u) {
++        d = ((uint)q[j] & 0xFFu) & 63u;
++        m = ((uint)q[j + 4u] & 0xFFu) & 63u;
++    } else {
++        uint a = (uint)q[j + 4u] & 0xFFu, b = (uint)q[j - 4u] & 0xFFu, c = (uint)q[j] & 0xFFu;
++        d = (a & 0x0Fu) | ((b >> 2) & 0x30u);
++        m = ((a >> 4) & 0x0Fu) | ((c >> 2) & 0x30u);
++    }
++    return d | (m << 8);
++}
++static inline float8 sj_q4_word_f8(uint w, float scale, float minv) {
++    float8 r;
++    r.s0 = (float)( w        & 0xFu) * scale - minv;
++    r.s1 = (float)((w >>  4) & 0xFu) * scale - minv;
++    r.s2 = (float)((w >>  8) & 0xFu) * scale - minv;
++    r.s3 = (float)((w >> 12) & 0xFu) * scale - minv;
++    r.s4 = (float)((w >> 16) & 0xFu) * scale - minv;
++    r.s5 = (float)((w >> 20) & 0xFu) * scale - minv;
++    r.s6 = (float)((w >> 24) & 0xFu) * scale - minv;
++    r.s7 = (float)((w >> 28) & 0xFu) * scale - minv;
++    return r;
++}
++#if SJ_Q4K_V >= 2
++#define SJ_Q4K_F8(w, s, m) sj_q4_word_f8((w), (s), (m))
++#else
++#define SJ_Q4K_F8(w, s, m) q4_k_to_fp32_packed8(as_ushort2(w), (s), (m))
++#endif
++
+ static inline float8 q4_k_to_fp32_packed8(ushort2 q4x8, float scale, float minv) {
+     float8 fp32x8;
+     fp32x8.s0 = (q4x8.s0 & 0x000F) * scale - minv;
+@@ -83,11 +121,17 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
+ 
+         // Load sub-block scale and min
+         global const uchar * sc = src0_s + (expert_id * ne01 + i01) * scales_per_row + sb * K_SCALE_SIZE;
++#if SJ_Q4K_V >= 1
++        uint sm = sj_scale_min_k4(j, sc);
++        float scale = (float)d_val * (float)(sm & 0xFFu);
++        float minv  = (float)dm_val * (float)(sm >> 8);
++#else
+         uchar sv, mn;
+         get_scale_min_k4(j, sc, &sv, &mn);
+ 
+         float scale = (float)d_val * (float)sv;
+         float minv  = (float)dm_val * (float)mn;
++#endif
+ 
+         // Load 4 uints of quants (32 nibbles = 32 elements)
+         uint q_base = expert_q_offset + ib * ne01 * 4 + i01;
+@@ -101,7 +145,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
+         // Load activations: 32 floats = 8 float4s
+         uint y_offset = i11 * ne00 / 4 + ib * 8;
+ 
+-        float8 fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s0), scale, minv);
++        float8 fp32x8 = SJ_Q4K_F8(regQ.s0, scale, minv);
+ 
+         float4 shared_y4;
+         shared_y4 = read_imagef(src1, (y_offset + 0));
+@@ -110,7 +154,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
+         shared_y4 = read_imagef(src1, (y_offset + 1));
+         acc += shared_y4 * fp32x8.hi;
+ 
+-        fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s1), scale, minv);
++        fp32x8 = SJ_Q4K_F8(regQ.s1, scale, minv);
+ 
+         shared_y4 = read_imagef(src1, (y_offset + 2));
+         acc += shared_y4 * fp32x8.lo;
+@@ -118,7 +162,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
+         shared_y4 = read_imagef(src1, (y_offset + 3));
+         acc += shared_y4 * fp32x8.hi;
+ 
+-        fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s2), scale, minv);
++        fp32x8 = SJ_Q4K_F8(regQ.s2, scale, minv);
+ 
+         shared_y4 = read_imagef(src1, (y_offset + 4));
+         acc += shared_y4 * fp32x8.lo;
+@@ -126,7 +170,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns(
+         shared_y4 = read_imagef(src1, (y_offset + 5));
+         acc += shared_y4 * fp32x8.hi;
+ 
+-        fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s3), scale, minv);
++        fp32x8 = SJ_Q4K_F8(regQ.s3, scale, minv);
+ 
+         shared_y4 = read_imagef(src1, (y_offset + 6));
+         acc += shared_y4 * fp32x8.lo;
+@@ -198,11 +242,17 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
+         half dm_val  = src0_dm[expert_d_offset + sb * ne01 + i01];
+ 
+         global const uchar * sc = src0_s + (expert_id * ne01 + i01) * scales_per_row + sb * K_SCALE_SIZE;
++#if SJ_Q4K_V >= 1
++        uint sm = sj_scale_min_k4(j, sc);
++        float scale = (float)d_val * (float)(sm & 0xFFu);
++        float minv  = (float)dm_val * (float)(sm >> 8);
++#else
+         uchar sv, mn;
+         get_scale_min_k4(j, sc, &sv, &mn);
+ 
+         float scale = (float)d_val * (float)sv;
+         float minv  = (float)dm_val * (float)mn;
++#endif
+ 
+         uint q_base = expert_q_offset + ib * ne01 * 4 + i01;
+ 
+@@ -214,7 +264,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
+ 
+         uint y_offset = i11 * ne00 / 4 + ib * 8;
+ 
+-        float8 fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s0), scale, minv);
++        float8 fp32x8 = SJ_Q4K_F8(regQ.s0, scale, minv);
+ 
+         float4 shared_y4;
+         shared_y4 = read_imagef(src1, (y_offset + 0));
+@@ -223,7 +273,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
+         shared_y4 = read_imagef(src1, (y_offset + 1));
+         acc += shared_y4 * fp32x8.hi;
+ 
+-        fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s1), scale, minv);
++        fp32x8 = SJ_Q4K_F8(regQ.s1, scale, minv);
+ 
+         shared_y4 = read_imagef(src1, (y_offset + 2));
+         acc += shared_y4 * fp32x8.lo;
+@@ -231,7 +281,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
+         shared_y4 = read_imagef(src1, (y_offset + 3));
+         acc += shared_y4 * fp32x8.hi;
+ 
+-        fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s2), scale, minv);
++        fp32x8 = SJ_Q4K_F8(regQ.s2, scale, minv);
+ 
+         shared_y4 = read_imagef(src1, (y_offset + 4));
+         acc += shared_y4 * fp32x8.lo;
+@@ -239,7 +289,7 @@ __kernel void kernel_gemv_moe_q4_k_f32_ns_wimg(
+         shared_y4 = read_imagef(src1, (y_offset + 5));
+         acc += shared_y4 * fp32x8.hi;
+ 
+-        fp32x8 = q4_k_to_fp32_packed8(as_ushort2(regQ.s3), scale, minv);
++        fp32x8 = SJ_Q4K_F8(regQ.s3, scale, minv);
+ 
+         shared_y4 = read_imagef(src1, (y_offset + 6));
+         acc += shared_y4 * fp32x8.lo;

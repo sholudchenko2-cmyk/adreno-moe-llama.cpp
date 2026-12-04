@@ -1,0 +1,1272 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index ea85d99..116e7a7 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -8611,19 +8611,27 @@ static bool adreno_e17_compiler_quirks(const ggml_backend_opencl_context *backen
+ }
+ 
+ inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ctx, const ggml_tensor *tensor) {
+-    // The moe weight repack kernels *_trans4_ns alias a private ushort8 through a uchar*.
+-    // Certain compilers (found with some A7x and A6x) miscompiles this, corrupting the weights.
+-    // So, exclude A6x and A7x from using Adreno MoE kernels for now.
+-    // The quants that have a general mul_mat_id kernel fallback to the general version; the
+-    // rest fallback to CPU.
+-    if (backend_ctx && (backend_ctx->adreno_gen == ADRENO_GPU_GEN::A6X ||
+-                        backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X ||
+-                        backend_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN)) {
++    // The moe weight repack kernels *_trans4_ns used to alias a private ushort8 through a uchar* (and to read
++    // ushort8/uint from 2-byte-aligned addresses inside packed blocks); some A7x/A6x compilers miscompiled that,
++    // corrupting the weights, so A6x/A7x were excluded here and fell back to the general kernels or the CPU.
++    // ★Sovereign S16.819: the repack/restore kernels (cvt.cl) now move bytes one at a time with no aliasing and
++    // no misaligned access - proven to produce the old bytes exactly (llama-patches/sj-cvt-check.cpp) - so A6x
++    // and A7x run the MoE kernels too. GGML_OPENCL_ADRENO_MOE=0 switches them off everywhere (the old behaviour,
++    // for comparison on the device); =1 forces them on also for an unknown Adreno and for E17 compilers.
++    static const int moe_env = [] {
++        const char * e = getenv("GGML_OPENCL_ADRENO_MOE");
++        return (e && e[0] != '\0') ? (e[0] != '0' ? 1 : 0) : -1;
++    }();
++    if (moe_env == 0) {
+         return false;
+     }
+-
+-    if (adreno_e17_compiler_quirks(backend_ctx)) {
+-        return false;
++    if (moe_env < 0) {
++        if (backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::ADRENO_UNKNOWN) {
++            return false;
++        }
++        if (adreno_e17_compiler_quirks(backend_ctx)) {
++            return false;
++        }
+     }
+ 
+     int ne01 = tensor->ne[1];
+diff --git a/ggml/src/ggml-opencl/kernels/cvt.cl b/ggml/src/ggml-opencl/kernels/cvt.cl
+index acc8f98..32ea768 100644
+--- a/ggml/src/ggml-opencl/kernels/cvt.cl
++++ b/ggml/src/ggml-opencl/kernels/cvt.cl
+@@ -297,6 +297,89 @@ kernel void kernel_restore_block_q4_0_noshuffle(
+     }
+ }
+ 
++// ★Sovereign S16.819 ------------------------------------------------------------------------------
++// The *_trans4_ns repack/restore kernels below used to read a block's quants as ushort8 (or a qh word as uint)
++// straight from a 2-byte-aligned address inside the packed block, and to shuffle nibbles through a uchar*
++// pointing into a PRIVATE vector/array. Adreno A6x/A7x compilers miscompile that aliasing (the reason the
++// MoE kernels were switched off there), and the misaligned vector access is undefined behaviour on any
++// device. These versions touch global memory one byte at a time and assemble/split 32-bit words with
++// shifts only - same bytes out, no aliasing, no misalignment. Verified bit-for-bit against the previous
++// kernels (both compiled as C++) on random blocks: src-tauri/llama-patches/sj-cvt-check.cpp.
++static inline uchar sj_ns_lo(uchar x0, uchar x1, uchar m0F) { return (uchar)((x0 & m0F) | ((x1 & m0F) << 4)); }
++static inline uchar sj_ns_hi(uchar x0, uchar x1, uchar mF0) { return (uchar)(((x0 & mF0) >> 4) | (x1 & mF0)); }
++
++// byte t of a little-endian stream held in 4 words
++static inline uchar sj_byte4(uint w0, uint w1, uint w2, uint w3, uint t) {
++    uint w = (t < 4u) ? w0 : (t < 8u) ? w1 : (t < 12u) ? w2 : w3;
++    return (uchar)((w >> (8u * (t & 3u))) & 0xFFu);
++}
++
++// 16 quant bytes (QK=32 types) -> unshuffled word w (0..3): out[i] = lo(in[2i],in[2i+1]), out[i+8] = hi(...)
++static inline uint sj_ns16_word(global const uchar * qs, uint w) {
++    uint r = 0u;
++    for (uint k = 0u; k < 4u; ++k) {
++        uint t = 4u * w + k;
++        uint i = t & 7u;
++        uchar x0 = qs[2u * i];
++        uchar x1 = qs[2u * i + 1u];
++        uchar o = (t < 8u) ? sj_ns_lo(x0, x1, (uchar)0x0F) : sj_ns_hi(x0, x1, (uchar)0xF0);
++        r |= ((uint)o) << (8u * k);
++    }
++    return r;
++}
++
++// inverse of sj_ns16_word over the 4 words
++static inline void sj_unns16(global uchar * qs, uint w0, uint w1, uint w2, uint w3) {
++    for (uint i = 0u; i < 8u; ++i) {
++        uchar x0 = sj_byte4(w0, w1, w2, w3, i);
++        uchar x1 = sj_byte4(w0, w1, w2, w3, i + 8u);
++        qs[2u * i]      = sj_ns_lo(x0, x1, (uchar)0x0F);
++        qs[2u * i + 1u] = sj_ns_hi(x0, x1, (uchar)0xF0);
++    }
++}
++
++// 128 quant bytes (Q4_K/Q5_K) -> unshuffled word u (0..31): per 32-byte group i, out[i*32+j] = lo(in[i*32+2j],
++// in[i*32+2j+1]), out[i*32+j+16] = hi(...)
++static inline uint sj_ns128_word(global const uchar * q, uint u, uchar m0F, uchar mF0) {
++    uint r = 0u;
++    for (uint k = 0u; k < 4u; ++k) {
++        uint t  = 4u * u + k;
++        uint i  = t >> 5;
++        uint rr = t & 31u;
++        uint j  = rr & 15u;
++        uchar x0 = q[i * 32u + 2u * j];
++        uchar x1 = q[i * 32u + 2u * j + 1u];
++        uchar o = (rr < 16u) ? sj_ns_lo(x0, x1, m0F) : sj_ns_hi(x0, x1, mF0);
++        r |= ((uint)o) << (8u * k);
++    }
++    return r;
++}
++
++// Q6_K ql (128 bytes) -> unshuffled word u (0..31): per 64-byte half i, out[i*64+j] = lo(x0,x1),
++// out[+16] = lo(x2,x3), out[+32] = hi(x0,x1), out[+48] = hi(x2,x3), x0/x1 = ql[i*64+2j(+1)], x2/x3 = ql[i*64+32+2j(+1)]
++static inline uint sj_ns128_q6_word(global const uchar * ql, uint u, uchar m0F, uchar mF0) {
++    uint r = 0u;
++    for (uint k = 0u; k < 4u; ++k) {
++        uint t   = 4u * u + k;
++        uint i   = t >> 6;
++        uint rr  = t & 63u;
++        uint j   = rr & 15u;
++        uint seg = rr >> 4;
++        uint base = i * 64u + ((seg & 1u) ? 32u : 0u) + 2u * j;
++        uchar xa = ql[base];
++        uchar xb = ql[base + 1u];
++        uchar o = (seg < 2u) ? sj_ns_lo(xa, xb, m0F) : sj_ns_hi(xa, xb, mF0);
++        r |= ((uint)o) << (8u * k);
++    }
++    return r;
++}
++
++// byte t of the 32-word stream gathered at src[base + u*stride]
++static inline uchar sj_byte_strided(global const uint * src, uint base, uint stride, uint t) {
++    uint w = src[base + (t >> 2) * stride];
++    return (uchar)((w >> (8u * (t & 3u))) & 0xFFu);
++}
++
+ kernel void kernel_convert_block_q4_0_trans4_ns(
+     global struct block_q4_0 * src0,
+     __global uint * dst_q,
+@@ -319,29 +402,11 @@ kernel void kernel_convert_block_q4_0_trans4_ns(
+     global struct block_q4_0 * b = src0 + src_blk_offset;
+     dst_d[dst_blk_offset] = b->d;
+ 
+-    // extract quantization and unshuffle
+-    ushort8 pre_block = ((global ushort8 *)(&(b->qs[0])))[0];
+-
+-    ushort8 post_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK4_0 / 4; ++i) {
+-        uchar x0 = pre_block_ptr[2*i + 0];
+-        uchar x1 = pre_block_ptr[2*i + 1];
+-
+-        post_block_ptr[i + 0        ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        post_block_ptr[i + QK4_0 / 4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    uint4 q_block = as_uint4(post_block);
+-
++    // ★Sovereign S16.819: unshuffle byte by byte (see sj_ns16_word)
+     uint offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    dst_q[offset] = q_block.x;
+-    dst_q[offset + ne01] = q_block.y;
+-    dst_q[offset + ne01 * 2] = q_block.z;
+-    dst_q[offset + ne01 * 3] = q_block.w;
++    for (uint w = 0u; w < 4u; ++w) {
++        dst_q[offset + w * ne01] = sj_ns16_word(b->qs, w);
++    }
+ }
+ 
+ kernel void kernel_restore_block_q4_0_trans4_ns(
+@@ -366,29 +431,9 @@ kernel void kernel_restore_block_q4_0_trans4_ns(
+     __global struct block_q4_0 * b = dst0 + dst_blk_offset;
+     b->d = src_d[src_d_offset];
+ 
+-    // collect transposed quantization parts for a block
++    // ★Sovereign S16.819: re-shuffle byte by byte (see sj_unns16)
+     uint src_q_offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    uint4 q_block;
+-    q_block.x = src_q[src_q_offset];
+-    q_block.y = src_q[src_q_offset + ne01];
+-    q_block.z = src_q[src_q_offset + ne01 * 2];
+-    q_block.w = src_q[src_q_offset + ne01 * 3];
+-
+-    ushort8 post_block = as_ushort8(q_block);
+-    ushort8 pre_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK4_0 / 4; ++i) {
+-        uchar x0 = post_block_ptr[i + 0];
+-        uchar x1 = post_block_ptr[i + QK4_0 / 4];
+-
+-        pre_block_ptr[2 * i + 0] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        pre_block_ptr[2 * i + 1] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    ((__global ushort8 *)(&(b->qs[0])))[0] = pre_block;
++    sj_unns16(b->qs, src_q[src_q_offset], src_q[src_q_offset + ne01], src_q[src_q_offset + ne01 * 2], src_q[src_q_offset + ne01 * 3]);
+ }
+ 
+ //------------------------------------------------------------------------------
+@@ -509,29 +554,11 @@ kernel void kernel_convert_block_q4_1_trans4_ns(
+     dst_d[dst_blk_offset] = b->d;
+     dst_m[dst_blk_offset] = b->m;
+ 
+-    // extract quantization and unshuffle
+-    ushort8 pre_block = ((global ushort8 *)(&(b->qs[0])))[0];
+-
+-    ushort8 post_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK4_1 / 4; ++i) {
+-        uchar x0 = pre_block_ptr[2*i + 0];
+-        uchar x1 = pre_block_ptr[2*i + 1];
+-
+-        post_block_ptr[i + 0        ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        post_block_ptr[i + QK4_1 / 4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    uint4 q_block = as_uint4(post_block);
+-
++    // ★Sovereign S16.819: unshuffle byte by byte (see sj_ns16_word)
+     uint offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    dst_q[offset] = q_block.x;
+-    dst_q[offset + ne01] = q_block.y;
+-    dst_q[offset + ne01 * 2] = q_block.z;
+-    dst_q[offset + ne01 * 3] = q_block.w;
++    for (uint w = 0u; w < 4u; ++w) {
++        dst_q[offset + w * ne01] = sj_ns16_word(b->qs, w);
++    }
+ }
+ 
+ kernel void kernel_restore_block_q4_1_trans4_ns(
+@@ -542,7 +569,7 @@ kernel void kernel_restore_block_q4_1_trans4_ns(
+     uint ne00,
+     uint ne01
+ ) {
+-    int i00 = get_global_id(1);
++    uint i00 = get_global_id(1);
+     uint i01 = get_global_id(0);
+     uint i02 = get_global_id(2);
+ 
+@@ -558,29 +585,9 @@ kernel void kernel_restore_block_q4_1_trans4_ns(
+     b->d = src_d[src_dm_offset];
+     b->m = src_m[src_dm_offset];
+ 
+-    // collect transposed quantization parts for a block
++    // ★Sovereign S16.819: re-shuffle byte by byte (see sj_unns16)
+     uint src_q_offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    uint4 q_block;
+-    q_block.x = src_q[src_q_offset];
+-    q_block.y = src_q[src_q_offset + ne01];
+-    q_block.z = src_q[src_q_offset + ne01 * 2];
+-    q_block.w = src_q[src_q_offset + ne01 * 3];
+-
+-    ushort8 post_block = as_ushort8(q_block);
+-    ushort8 pre_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK4_0 / 4; ++i) {
+-        uchar x0 = post_block_ptr[i + 0];
+-        uchar x1 = post_block_ptr[i + QK4_0 / 4];
+-
+-        pre_block_ptr[2 * i + 0] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        pre_block_ptr[2 * i + 1] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    ((__global ushort8 *)(&(b->qs[0])))[0] = pre_block;
++    sj_unns16(b->qs, src_q[src_q_offset], src_q[src_q_offset + ne01], src_q[src_q_offset + ne01 * 2], src_q[src_q_offset + ne01 * 3]);
+ }
+ 
+ //------------------------------------------------------------------------------
+@@ -707,30 +714,13 @@ kernel void kernel_convert_block_q5_0_trans4_ns(
+     global struct block_q5_0 * b = src0 + src_blk_offset;
+     dst_d[dst_blk_offset] = b->d;
+ 
+-    dst_qh[dst_blk_offset] = ((global uint *)(&(b->qh[0])))[0];
+-
+-    // extract quantization and unshuffle
+-    ushort8 pre_block = ((global ushort8 *)(&(b->qs[0])))[0];
+-    ushort8 post_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK5_0 / 4; ++i) {
+-        uchar x0 = pre_block_ptr[2*i + 0];
+-        uchar x1 = pre_block_ptr[2*i + 1];
+-
+-        post_block_ptr[i + 0        ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        post_block_ptr[i + QK5_0 / 4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    uint4 q_block = as_uint4(post_block);
++    // ★Sovereign S16.819: qh sits at byte 2 of the block - assemble the word, do not read it as uint
++    dst_qh[dst_blk_offset] = (uint)b->qh[0] | ((uint)b->qh[1] << 8) | ((uint)b->qh[2] << 16) | ((uint)b->qh[3] << 24);
+ 
+     uint offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    dst_qs[offset] = q_block.x;
+-    dst_qs[offset + ne01] = q_block.y;
+-    dst_qs[offset + ne01 * 2] = q_block.z;
+-    dst_qs[offset + ne01 * 3] = q_block.w;
++    for (uint w = 0u; w < 4u; ++w) {
++        dst_qs[offset + w * ne01] = sj_ns16_word(b->qs, w);
++    }
+ }
+ 
+ kernel void kernel_restore_block_q5_0_trans4_ns(
+@@ -741,7 +731,7 @@ kernel void kernel_restore_block_q5_0_trans4_ns(
+     uint ne00,
+     uint ne01
+ ) {
+-    int i00 = get_global_id(1);
++    uint i00 = get_global_id(1);
+     uint i01 = get_global_id(0);
+     uint i02 = get_global_id(2);
+ 
+@@ -756,31 +746,15 @@ kernel void kernel_restore_block_q5_0_trans4_ns(
+     __global struct block_q5_0 * b = dst0 + dst_blk_offset;
+     b->d = src_d[src_blk_offset];
+ 
+-    ((__global uint *)(&(b->qh[0])))[0] = src_qh[src_blk_offset];
++    // ★Sovereign S16.819: split the qh word into its 4 bytes
++    uint qh = src_qh[src_blk_offset];
++    b->qh[0] = (uchar)(qh & 0xFFu);
++    b->qh[1] = (uchar)((qh >> 8) & 0xFFu);
++    b->qh[2] = (uchar)((qh >> 16) & 0xFFu);
++    b->qh[3] = (uchar)((qh >> 24) & 0xFFu);
+ 
+-    // collect transposed quantization parts for a block
+     uint src_q_offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    uint4 q_block;
+-    q_block.x = src_qs[src_q_offset];
+-    q_block.y = src_qs[src_q_offset + ne01];
+-    q_block.z = src_qs[src_q_offset + ne01 * 2];
+-    q_block.w = src_qs[src_q_offset + ne01 * 3];
+-
+-    ushort8 post_block = as_ushort8(q_block);
+-    ushort8 pre_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK5_0 / 4; ++i) {
+-        uchar x0 = post_block_ptr[i + 0];
+-        uchar x1 = post_block_ptr[i + QK5_0 / 4];
+-
+-        pre_block_ptr[2 * i + 0] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        pre_block_ptr[2 * i + 1] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    ((__global ushort8 *)(&(b->qs[0])))[0] = pre_block;
++    sj_unns16(b->qs, src_qs[src_q_offset], src_qs[src_q_offset + ne01], src_qs[src_q_offset + ne01 * 2], src_qs[src_q_offset + ne01 * 3]);
+ }
+ 
+ //------------------------------------------------------------------------------
+@@ -921,30 +895,13 @@ kernel void kernel_convert_block_q5_1_trans4_ns(
+     dst_d[dst_blk_offset] = b->d;
+     dst_m[dst_blk_offset] = b->m;
+ 
+-    dst_qh[dst_blk_offset] = ((global uint *)(&(b->qh[0])))[0];
+-
+-    // extract quantization and unshuffle
+-    ushort8 pre_block = ((global ushort8 *)(&(b->qs[0])))[0];
+-    ushort8 post_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK5_1 / 4; ++i) {
+-        uchar x0 = pre_block_ptr[2*i + 0];
+-        uchar x1 = pre_block_ptr[2*i + 1];
+-
+-        post_block_ptr[i + 0        ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        post_block_ptr[i + QK5_1 / 4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    uint4 q_block = as_uint4(post_block);
++    // ★Sovereign S16.819: assemble the qh word byte by byte
++    dst_qh[dst_blk_offset] = (uint)b->qh[0] | ((uint)b->qh[1] << 8) | ((uint)b->qh[2] << 16) | ((uint)b->qh[3] << 24);
+ 
+     uint offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    dst_qs[offset] = q_block.x;
+-    dst_qs[offset + ne01] = q_block.y;
+-    dst_qs[offset + ne01 * 2] = q_block.z;
+-    dst_qs[offset + ne01 * 3] = q_block.w;
++    for (uint w = 0u; w < 4u; ++w) {
++        dst_qs[offset + w * ne01] = sj_ns16_word(b->qs, w);
++    }
+ }
+ 
+ kernel void kernel_restore_block_q5_1_trans4_ns(
+@@ -956,7 +913,7 @@ kernel void kernel_restore_block_q5_1_trans4_ns(
+     uint ne00,
+     uint ne01
+ ) {
+-    int i00 = get_global_id(1);
++    uint i00 = get_global_id(1);
+     uint i01 = get_global_id(0);
+     uint i02 = get_global_id(2);
+ 
+@@ -972,30 +929,15 @@ kernel void kernel_restore_block_q5_1_trans4_ns(
+     b->d = src_d[src_blk_offset];
+     b->m = src_m[src_blk_offset];
+ 
+-    ((__global uint *)(&(b->qh[0])))[0] = src_qh[src_blk_offset];
++    // ★Sovereign S16.819: split the qh word into its 4 bytes
++    uint qh = src_qh[src_blk_offset];
++    b->qh[0] = (uchar)(qh & 0xFFu);
++    b->qh[1] = (uchar)((qh >> 8) & 0xFFu);
++    b->qh[2] = (uchar)((qh >> 16) & 0xFFu);
++    b->qh[3] = (uchar)((qh >> 24) & 0xFFu);
+ 
+-    // collect transposed quantization parts for a block
+     uint src_q_offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    uint4 q_block;
+-    q_block.x = src_qs[src_q_offset];
+-    q_block.y = src_qs[src_q_offset + ne01];
+-    q_block.z = src_qs[src_q_offset + ne01 * 2];
+-    q_block.w = src_qs[src_q_offset + ne01 * 3];
+-
+-    ushort8 post_block = as_ushort8(q_block);
+-    ushort8 pre_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK5_1 / 4; ++i) {
+-        uchar x0 = post_block_ptr[i + 0];
+-        uchar x1 = post_block_ptr[i + QK5_1 / 4];
+-
+-        pre_block_ptr[2 * i + 0] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        pre_block_ptr[2 * i + 1] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-    ((__global ushort8 *)(&(b->qs[0])))[0] = pre_block;
++    sj_unns16(b->qs, src_qs[src_q_offset], src_qs[src_q_offset + ne01], src_qs[src_q_offset + ne01 * 2], src_qs[src_q_offset + ne01 * 3]);
+ }
+ 
+ kernel void kernel_convert_block_q4_k_trans4_ns(
+@@ -1026,26 +968,10 @@ kernel void kernel_convert_block_q4_k_trans4_ns(
+     dst_d [dst_blk_offset] = b->d;
+     dst_dm[dst_blk_offset] = b->dm;
+ 
+-    uint4 qv[8];
+-    uchar * qv_bytes = (uchar *)qv;
+-    for (int i = 0; i < QK_K / 64; ++i) {
+-        for (int j = 0; j < 16; ++j) {
+-            uchar x0 = b->q[i*32 + 2*j];
+-            uchar x1 = b->q[i*32 + 2*j + 1];
+-
+-            qv_bytes[i*32 + j     ] = convert_uchar(x0 & mask_0F) | convert_uchar((x1 & mask_0F) << 4);
+-            qv_bytes[i*32 + j + 16] = convert_uchar((x0 & mask_F0) >> 4) | convert_uchar(x1 & mask_F0);
+-        }
+-    }
+-
++    // ★Sovereign S16.819: unshuffle byte by byte (see sj_ns128_word) - no private uint4[] read through uchar*
+     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+-    #pragma unroll
+-    for (int p = 0; p < 8; ++p) {
+-        uint4 v = qv[p];
+-        dst_q[base + (p * 4 + 0) * ne01] = v.x;
+-        dst_q[base + (p * 4 + 1) * ne01] = v.y;
+-        dst_q[base + (p * 4 + 2) * ne01] = v.z;
+-        dst_q[base + (p * 4 + 3) * ne01] = v.w;
++    for (uint u = 0u; u < 32u; ++u) {
++        dst_q[base + u * ne01] = sj_ns128_word(b->q, u, mask_0F, mask_F0);
+     }
+ 
+     __global uchar * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
+@@ -1091,21 +1017,13 @@ kernel void kernel_restore_block_q4_k_trans4_ns(
+ 
+     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+ 
+-    uint4 qv[8];
+-    for (int p = 0; p < 8; ++p) {
+-        qv[p].x = src_q[base + (p * 4 + 0) * ne01];
+-        qv[p].y = src_q[base + (p * 4 + 1) * ne01];
+-        qv[p].z = src_q[base + (p * 4 + 2) * ne01];
+-        qv[p].w = src_q[base + (p * 4 + 3) * ne01];
+-    }
+-
+-    uchar * qv_bytes = (uchar *)qv;
+-    for (int i = 0; i < QK_K / 64; ++i) {
+-        for (int j = 0; j < 16; ++j) {
+-            uchar lo = qv_bytes[i*32 + j];
+-            uchar hi = qv_bytes[i*32 + j + 16];
+-            b->q[i*32 + 2*j]     = convert_uchar((lo & mask_0F) | ((hi & mask_0F) << 4));
+-            b->q[i*32 + 2*j + 1] = convert_uchar(((lo & mask_F0) >> 4) | (hi & mask_F0));
++    // ★Sovereign S16.819: re-shuffle byte by byte straight from the strided words (see sj_byte_strided)
++    for (uint i = 0u; i < 4u; ++i) {
++        for (uint j = 0u; j < 16u; ++j) {
++            uchar lo = sj_byte_strided(src_q, base, ne01, i * 32u + j);
++            uchar hi = sj_byte_strided(src_q, base, ne01, i * 32u + j + 16u);
++            b->q[i*32u + 2u*j]      = sj_ns_lo(lo, hi, mask_0F);
++            b->q[i*32u + 2u*j + 1u] = sj_ns_hi(lo, hi, mask_F0);
+         }
+     }
+ }
+@@ -1223,26 +1141,10 @@ kernel void kernel_convert_block_q5_k_trans4_ns(
+         dst_qh[i01 + (i00 * 8 + k) * ne01 + i02 * ne00_blk * 8 * ne01] = packed;
+     }
+ 
+-    uint4 qv[8];
+-    uchar * qv_bytes = (uchar *)qv;
+-    for (int i = 0; i < QK_K / 64; ++i) {
+-        for (int j = 0; j < 16; ++j) {
+-            uchar x0 = b->qs[i*32 + 2*j];
+-            uchar x1 = b->qs[i*32 + 2*j + 1];
+-
+-            qv_bytes[i*32 + j     ] = convert_uchar(x0 & mask_0F) | convert_uchar((x1 & mask_0F) << 4);
+-            qv_bytes[i*32 + j + 16] = convert_uchar((x0 & mask_F0) >> 4) | convert_uchar(x1 & mask_F0);
+-        }
+-    }
+-
++    // ★Sovereign S16.819: unshuffle byte by byte (see sj_ns128_word)
+     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+-    #pragma unroll
+-    for (int p = 0; p < 8; ++p) {
+-        uint4 v = qv[p];
+-        dst_qs[base + (p * 4 + 0) * ne01] = v.x;
+-        dst_qs[base + (p * 4 + 1) * ne01] = v.y;
+-        dst_qs[base + (p * 4 + 2) * ne01] = v.z;
+-        dst_qs[base + (p * 4 + 3) * ne01] = v.w;
++    for (uint u = 0u; u < 32u; ++u) {
++        dst_qs[base + u * ne01] = sj_ns128_word(b->qs, u, mask_0F, mask_F0);
+     }
+ 
+     __global uchar * s_dst = dst_s + (i02 * ne01 + i01) * ne00_blk * K_SCALE_SIZE + i00 * K_SCALE_SIZE;
+@@ -1304,21 +1206,13 @@ kernel void kernel_restore_block_q5_k_trans4_ns(
+ 
+     uint base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+ 
+-    uint4 qv[8];
+-    for (int p = 0; p < 8; ++p) {
+-        qv[p].x = src_qs[base + (p * 4 + 0) * ne01];
+-        qv[p].y = src_qs[base + (p * 4 + 1) * ne01];
+-        qv[p].z = src_qs[base + (p * 4 + 2) * ne01];
+-        qv[p].w = src_qs[base + (p * 4 + 3) * ne01];
+-    }
+-
+-    uchar * qv_bytes = (uchar *)qv;
+-    for (int i = 0; i < QK_K / 64; ++i) {
+-        for (int j = 0; j < 16; ++j) {
+-            uchar lo = qv_bytes[i*32 + j];
+-            uchar hi = qv_bytes[i*32 + j + 16];
+-            b->qs[i*32 + 2*j]     = convert_uchar((lo & mask_0F) | ((hi & mask_0F) << 4));
+-            b->qs[i*32 + 2*j + 1] = convert_uchar(((lo & mask_F0) >> 4) | (hi & mask_F0));
++    // ★Sovereign S16.819: re-shuffle byte by byte straight from the strided words
++    for (uint i = 0u; i < 4u; ++i) {
++        for (uint j = 0u; j < 16u; ++j) {
++            uchar lo = sj_byte_strided(src_qs, base, ne01, i * 32u + j);
++            uchar hi = sj_byte_strided(src_qs, base, ne01, i * 32u + j + 16u);
++            b->qs[i*32u + 2u*j]      = sj_ns_lo(lo, hi, mask_0F);
++            b->qs[i*32u + 2u*j + 1u] = sj_ns_hi(lo, hi, mask_F0);
+         }
+     }
+ }
+@@ -1351,30 +1245,10 @@ kernel void kernel_convert_block_q6_k_trans4_ns(
+ 
+     dst_d[dst_blk_offset] = b->d;
+ 
+-    uint4 qlv[8];
+-    uchar * qlv_bytes = (uchar *)qlv;
+-    for (int i = 0; i < 2; ++i) {
+-        for (int j = 0; j < 16; ++j) {
+-            uchar x0 = b->ql[i*64 + 2*j];
+-            uchar x1 = b->ql[i*64 + 2*j + 1];
+-            uchar x2 = b->ql[i*64 + 32 + 2*j];
+-            uchar x3 = b->ql[i*64 + 32 + 2*j + 1];
+-            qlv_bytes[i*64 + j     ] = convert_uchar(x0 & mask_0F) | convert_uchar((x1 & mask_0F) << 4);
+-            qlv_bytes[i*64 + j + 16] = convert_uchar(x2 & mask_0F) | convert_uchar((x3 & mask_0F) << 4);
+-            qlv_bytes[i*64 + j + 32] = convert_uchar((x0 & mask_F0) >> 4) | convert_uchar(x1 & mask_F0);
+-            qlv_bytes[i*64 + j + 48] = convert_uchar((x2 & mask_F0) >> 4) | convert_uchar(x3 & mask_F0);
+-        }
+-    }
+-
++    // ★Sovereign S16.819: unshuffle byte by byte (see sj_ns128_q6_word)
+     uint ql_base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+-
+-    #pragma unroll
+-    for (int p = 0; p < 8; ++p) {
+-        uint4 v = qlv[p];
+-        dst_ql[ql_base + (p * 4 + 0) * ne01] = v.x;
+-        dst_ql[ql_base + (p * 4 + 1) * ne01] = v.y;
+-        dst_ql[ql_base + (p * 4 + 2) * ne01] = v.z;
+-        dst_ql[ql_base + (p * 4 + 3) * ne01] = v.w;
++    for (uint u = 0u; u < 32u; ++u) {
++        dst_ql[ql_base + u * ne01] = sj_ns128_q6_word(b->ql, u, mask_0F, mask_F0);
+     }
+ 
+     uint qhv[16] = {0};
+@@ -1433,21 +1307,13 @@ kernel void kernel_restore_block_q6_k_trans4_ns(
+     b->d = src_d[src_blk_offset];
+ 
+     uint ql_base = i02 * ne00_blk * ne01 * 32 + i00 * ne01 * 32 + i01;
+-    uint4 qlv[8];
+-    for (int p = 0; p < 8; ++p) {
+-        qlv[p].x = src_ql[ql_base + (p * 4 + 0) * ne01];
+-        qlv[p].y = src_ql[ql_base + (p * 4 + 1) * ne01];
+-        qlv[p].z = src_ql[ql_base + (p * 4 + 2) * ne01];
+-        qlv[p].w = src_ql[ql_base + (p * 4 + 3) * ne01];
+-    }
+-
+-    uchar * qlv_bytes = (uchar *)qlv;
++    // ★Sovereign S16.819: read the bytes straight from the strided words - no private uint4[] read through uchar*
+     for (int i = 0; i < 2; ++i) {
+         for (int j = 0; j < 16; ++j) {
+-            uchar lo_02 = qlv_bytes[i*64 + j];
+-            uchar lo_13 = qlv_bytes[i*64 + j + 16];
+-            uchar hi_02 = qlv_bytes[i*64 + j + 32];
+-            uchar hi_13 = qlv_bytes[i*64 + j + 48];
++            uchar lo_02 = sj_byte_strided(src_ql, ql_base, ne01, (uint)(i*64 + j));
++            uchar lo_13 = sj_byte_strided(src_ql, ql_base, ne01, (uint)(i*64 + j + 16));
++            uchar hi_02 = sj_byte_strided(src_ql, ql_base, ne01, (uint)(i*64 + j + 32));
++            uchar hi_13 = sj_byte_strided(src_ql, ql_base, ne01, (uint)(i*64 + j + 48));
+             b->ql[i*64 + 2*j]          = convert_uchar((lo_02 & mask_0F) | ((hi_02 & mask_0F) << 4));
+             b->ql[i*64 + 2*j + 1]      = convert_uchar(((lo_02 & mask_F0) >> 4) | (hi_02 & mask_F0));
+             b->ql[i*64 + 32 + 2*j]     = convert_uchar((lo_13 & mask_0F) | ((hi_13 & mask_0F) << 4));
+@@ -1687,29 +1553,11 @@ kernel void kernel_convert_block_mxfp4_trans4_ns(
+     global struct block_mxfp4 * b = src0 + src_blk_offset;
+     dst_e[dst_blk_offset] = b->e;
+ 
+-    // extract quantization and unshuffle
+-    ushort8 pre_block = ((global ushort8 *)(&(b->qs[0])))[0];
+-
+-    ushort8 post_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK_MXFP4 / 4; ++i) {
+-        uchar x0 = pre_block_ptr[2*i + 0];
+-        uchar x1 = pre_block_ptr[2*i + 1];
+-
+-        post_block_ptr[i + 0        ] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        post_block_ptr[i + QK_MXFP4 / 4] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    uint4 q_block = as_uint4(post_block);
+-
++    // ★Sovereign S16.819: qs sits at byte 1 of the block - unshuffle byte by byte (see sj_ns16_word)
+     uint offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    dst_q[offset] = q_block.x;
+-    dst_q[offset + ne01] = q_block.y;
+-    dst_q[offset + ne01 * 2] = q_block.z;
+-    dst_q[offset + ne01 * 3] = q_block.w;
++    for (uint w = 0u; w < 4u; ++w) {
++        dst_q[offset + w * ne01] = sj_ns16_word(b->qs, w);
++    }
+ }
+ 
+ kernel void kernel_restore_block_mxfp4_trans4_ns(
+@@ -1734,29 +1582,9 @@ kernel void kernel_restore_block_mxfp4_trans4_ns(
+     __global struct block_mxfp4 * b = dst0 + dst_blk_offset;
+     b->e = src_e[src_d_offset];
+ 
+-    // collect transposed quantization parts for a block
++    // ★Sovereign S16.819: re-shuffle byte by byte (see sj_unns16)
+     uint src_q_offset = i02 * ne00_blk * ne01 * 4 + i00 * ne01 * 4 + i01;
+-    uint4 q_block;
+-    q_block.x = src_q[src_q_offset];
+-    q_block.y = src_q[src_q_offset + ne01];
+-    q_block.z = src_q[src_q_offset + ne01 * 2];
+-    q_block.w = src_q[src_q_offset + ne01 * 3];
+-
+-    ushort8 post_block = as_ushort8(q_block);
+-    ushort8 pre_block = (ushort8)(0);
+-
+-    uchar * pre_block_ptr = (uchar *)(&pre_block);
+-    uchar * post_block_ptr = (uchar *)(&post_block);
+-
+-    for (int i = 0; i < QK_MXFP4 / 4; ++i) {
+-        uchar x0 = post_block_ptr[i + 0];
+-        uchar x1 = post_block_ptr[i + QK_MXFP4 / 4];
+-
+-        pre_block_ptr[2 * i + 0] = convert_uchar(x0 & 0x0F) | convert_uchar((x1 & 0x0F) << 4);
+-        pre_block_ptr[2 * i + 1] = convert_uchar((x0 & 0xF0) >> 4) | convert_uchar(x1 & 0xF0);
+-    }
+-
+-    ((__global ushort8 *)(&(b->qs[0])))[0] = pre_block;
++    sj_unns16(b->qs, src_q[src_q_offset], src_q[src_q_offset + ne01], src_q[src_q_offset + ne01 * 2], src_q[src_q_offset + ne01 * 3]);
+ }
+ 
+ 
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32.cl
+index 4c3d5f0..5461df9 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32.cl
+@@ -109,8 +109,9 @@ kernel void kernel_mul_mv_q4_K_f32(
+ 
+     global float * y4 = y + ix * QK_K + 64 * iq + 8 * ir;
+ 
+-    ushort  sc16[4];
+-    uchar * sc8 = (uchar *)sc16;
++    // ★Sovereign S16.819: no private ushort[4] read through a uchar* (A6x/A7x compilers miscompile that);
++    // the 8 scale bytes come from the ushort4 by as_uchar8, a defined bit reinterpretation.
++    ushort4 sc16;
+ 
+     for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+@@ -133,10 +134,11 @@ kernel void kernel_mul_mv_q4_K_f32(
+         global half     * dh = &x[ib].d;
+ 
+         for (int row = 0; row < N_DST; row++) {
+-            sc16[0] = sc[0] & kmask1;
+-            sc16[1] = sc[2] & kmask1;
+-            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+-            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            sc16.s0 = sc[0] & kmask1;
++            sc16.s1 = sc[2] & kmask1;
++            sc16.s2 = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
++            sc16.s3 = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            uchar8 sc8 = as_uchar8(sc16);
+ 
+             global ushort * q2 = q1 + 32;
+ 
+@@ -155,11 +157,11 @@ kernel void kernel_mul_mv_q4_K_f32(
+ 
+             float dall = dh[0];
+             float dmin = dh[1];
+-            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8[0] +
+-                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8[1] * 1.f/16.f +
+-                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8[4] +
+-                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8[5] * 1.f/16.f) -
+-                         dmin * (sumy.s0 * sc8[2] + sumy.s1 * sc8[3] + sumy.s2 * sc8[6] + sumy.s3 * sc8[7]);
++            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8.s0 +
++                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8.s1 * 1.f/16.f +
++                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8.s4 +
++                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8.s5 * 1.f/16.f) -
++                         dmin * (sumy.s0 * sc8.s2 + sumy.s1 * sc8.s3 + sumy.s2 * sc8.s6 + sumy.s3 * sc8.s7);
+ 
+             q1 += nb01/2;
+             sc += nb01/2;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
+index 5316bd3..c8c5be3 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q4_k_f32_flat.cl
+@@ -121,8 +121,9 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
+ 
+     global float * y4 = y + ix * QK_K + 64 * iq + 8 * ir;
+ 
+-    ushort  sc16[4];
+-    uchar * sc8 = (uchar *)sc16;
++    // ★Sovereign S16.819: no private ushort[4] read through a uchar* (A6x/A7x compilers miscompile that);
++    // the 8 scale bytes come from the ushort4 by as_uchar8, a defined bit reinterpretation.
++    ushort4 sc16;
+ 
+     for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+@@ -146,10 +147,11 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
+         global half   * dm = blk_dm + ib;
+ 
+         for (int row = 0; row < N_DST; row++) {
+-            sc16[0] = sc[0] & kmask1;
+-            sc16[1] = sc[2] & kmask1;
+-            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+-            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            sc16.s0 = sc[0] & kmask1;
++            sc16.s1 = sc[2] & kmask1;
++            sc16.s2 = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
++            sc16.s3 = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            uchar8 sc8 = as_uchar8(sc16);
+ 
+             global ushort * q2 = q1 + 32;
+ 
+@@ -177,11 +179,11 @@ kernel void kernel_mul_mv_q4_K_f32_flat(
+ 
+             float dall = *d;
+             float dmin = *dm;
+-            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8[0] +
+-                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8[1] * 1.f/16.f +
+-                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8[4] +
+-                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8[5] * 1.f/16.f) -
+-                         dmin * (sumy.s0 * sc8[2] + sumy.s1 * sc8[3] + sumy.s2 * sc8[6] + sumy.s3 * sc8[7]);
++            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8.s0 +
++                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8.s1 * 1.f/16.f +
++                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8.s4 +
++                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8.s5 * 1.f/16.f) -
++                         dmin * (sumy.s0 * sc8.s2 + sumy.s1 * sc8.s3 + sumy.s2 * sc8.s6 + sumy.s3 * sc8.s7);
+ 
+             q1 += blk*64;
+             sc += blk*6;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32.cl
+index b2058ab..b97cbb4 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32.cl
+@@ -112,8 +112,9 @@ kernel void kernel_mul_mv_q5_K_f32(
+     uchar u1_hi = (uchar)(1 << (2*iq + 4));
+     uchar u2_hi = (uchar)(2 << (2*iq + 4));
+ 
+-    ushort  sc16[4];
+-    uchar * sc8 = (uchar *)sc16;
++    // ★Sovereign S16.819: no private ushort[4] read through a uchar* (A6x/A7x compilers miscompile that);
++    // the 8 scale bytes come from the ushort4 by as_uchar8, a defined bit reinterpretation.
++    ushort4 sc16;
+ 
+     for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+@@ -137,10 +138,11 @@ kernel void kernel_mul_mv_q5_K_f32(
+         global half   * dh = &x[ib].d;
+ 
+         for (int row = 0; row < N_DST; row++) {
+-            sc16[0] = sc[0] & kmask1;
+-            sc16[1] = sc[2] & kmask1;
+-            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+-            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            sc16.s0 = sc[0] & kmask1;
++            sc16.s1 = sc[2] & kmask1;
++            sc16.s2 = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
++            sc16.s3 = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            uchar8 sc8 = as_uchar8(sc16);
+ 
+             global ushort * q2 = q1 + 32;
+ 
+@@ -159,11 +161,11 @@ kernel void kernel_mul_mv_q5_K_f32(
+ 
+             float dall = dh[0];
+             float dmin = dh[1];
+-            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8[0] +
+-                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8[1] * 1.f/16.f +
+-                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8[4] +
+-                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8[5] * 1.f/16.f) -
+-                         dmin * (sumy.s0 * sc8[2] + sumy.s1 * sc8[3] + sumy.s2 * sc8[6] + sumy.s3 * sc8[7]);
++            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8.s0 +
++                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8.s1 * 1.f/16.f +
++                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8.s4 +
++                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8.s5 * 1.f/16.f) -
++                         dmin * (sumy.s0 * sc8.s2 + sumy.s1 * sc8.s3 + sumy.s2 * sc8.s6 + sumy.s3 * sc8.s7);
+ 
+             q1  += nb01/2;
+             sc  += nb01/2;
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32_flat.cl b/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32_flat.cl
+index ab2e1fa..eeb395e 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32_flat.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_q5_k_f32_flat.cl
+@@ -126,8 +126,9 @@ kernel void kernel_mul_mv_q5_K_f32_flat(
+     uchar u1_hi = (uchar)(1 << (2*iq + 4));
+     uchar u2_hi = (uchar)(2 << (2*iq + 4));
+ 
+-    ushort  sc16[4];
+-    uchar * sc8 = (uchar *)sc16;
++    // ★Sovereign S16.819: no private ushort[4] read through a uchar* (A6x/A7x compilers miscompile that);
++    // the 8 scale bytes come from the ushort4 by as_uchar8, a defined bit reinterpretation.
++    ushort4 sc16;
+ 
+     for (int ib = ix; ib < nb; ib += BLOCK_STRIDE) {
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+@@ -152,10 +153,11 @@ kernel void kernel_mul_mv_q5_K_f32_flat(
+         global half   * dm = blk_dm + ib;
+ 
+         for (int row = 0; row < N_DST; row++) {
+-            sc16[0] = sc[0] & kmask1;
+-            sc16[1] = sc[2] & kmask1;
+-            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+-            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            sc16.s0 = sc[0] & kmask1;
++            sc16.s1 = sc[2] & kmask1;
++            sc16.s2 = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
++            sc16.s3 = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
++            uchar8 sc8 = as_uchar8(sc16);
+ 
+             global ushort * q2 = q1 + 32;
+ 
+@@ -215,11 +217,11 @@ kernel void kernel_mul_mv_q5_K_f32_flat(
+ 
+             float dall = *d;
+             float dmin = *dm;
+-            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8[0] +
+-                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8[1] * 1.f/16.f +
+-                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8[4] +
+-                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8[5] * 1.f/16.f) -
+-                         dmin * (sumy.s0 * sc8[2] + sumy.s1 * sc8[3] + sumy.s2 * sc8[6] + sumy.s3 * sc8[7]);
++            sumf[row] += dall * ((acc1.s0 + 1.f/256.f * acc1.s1) * sc8.s0 +
++                                 (acc1.s2 + 1.f/256.f * acc1.s3) * sc8.s1 * 1.f/16.f +
++                                 (acc2.s0 + 1.f/256.f * acc2.s1) * sc8.s4 +
++                                 (acc2.s2 + 1.f/256.f * acc2.s3) * sc8.s5 * 1.f/16.f) -
++                         dmin * (sumy.s0 * sc8.s2 + sumy.s1 * sc8.s3 + sumy.s2 * sc8.s6 + sumy.s3 * sc8.s7);
+ 
+             q1 += blk*64;
+             qh += blk*32;
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index e9af712..9be71fc 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -89,6 +89,25 @@ enum rpc_cmd {
+ 
+ static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
+ 
++// ★Sovereign S16.819 (D325) - ask the remote device whether it can run an op.
++// Upstream answers `true` for every op of a remote device ("TODO: call the remote backend and cache the
++// results"), so the scheduler hands a remote GPU ops its backend cannot run and the worker aborts (ggml-opencl:
++// GGML_ASSERT after "op not supported"). The server advertises this extra command in the HELLO padding byte,
++// which upstream always sends as 0: old servers keep the old behaviour, old clients never send the command,
++// so the wire protocol stays 8.x-compatible both ways. The id is past the upstream commands on purpose.
++static constexpr uint8_t RPC_CMD_SJ_SUPPORTS_OP     = 31; // past RPC_CMD_COUNT, inside the enum's value range
++static constexpr uint8_t SJ_RPC_FEATURE_SUPPORTS_OP = 0x01;
++
++// | device (4) | n_tensors (4) | n_tensors * rpc_tensor | - the op first, then its sources (linked by id)
++struct rpc_msg_sj_supports_op_hdr {
++    uint32_t device;
++    uint32_t n_tensors;
++};
++struct rpc_msg_sj_supports_op_rsp {
++    uint8_t supported;
++    uint8_t padding[7];
++};
++
+ // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
+ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+ 
+@@ -395,7 +414,7 @@ static inline void rpc_cpu_relax() {
+ // Performs HELLO handshake with transport auto-negotiation.
+ // Advertises local capabilities via conn_caps; if the server responds with
+ // matching capabilities, the socket is upgraded transparently.
+-static bool negotiate_hello(const std::shared_ptr<socket_t> & sock) {
++static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint8_t * server_features = nullptr) {
+     rpc_msg_hello_req request = {};
+     rpc_msg_hello_rsp response = {};
+ 
+@@ -411,6 +430,9 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock) {
+     }
+ 
+     sock->update_caps(response.conn_caps);
++    if (server_features) {
++        *server_features = response.padding; // ★Sovereign S16.819: upstream servers send 0
++    }
+     return true;
+ }
+ 
+@@ -482,6 +504,7 @@ public:
+     void busy_spin_acquire();
+     void busy_spin_release();
+     void graph_compute(uint32_t device, const ggml_cgraph * cgraph);
++    uint8_t features() const { return server_features; } // ★Sovereign S16.819
+ 
+     void start(const std::string & endpoint);
+     void work();
+@@ -510,6 +533,7 @@ private:
+     std::atomic_uint busy_spin_users = 0;
+     std::atomic_bool running;
+     std::thread      thread;
++    uint8_t          server_features = 0; // ★Sovereign S16.819: HELLO padding byte of the server
+ };
+ 
+ static void rpc_dispatcher_trampoline(rpc_dispatcher * dispatcher)
+@@ -622,7 +646,7 @@ void rpc_dispatcher::start(const std::string & endpoint) {
+     if (sock == nullptr) {
+         GGML_ABORT("Failed to connect to %s\n", endpoint.c_str());
+     }
+-    if (!negotiate_hello(sock)) {
++    if (!negotiate_hello(sock, &server_features)) {
+         GGML_ABORT("RPC handshake failed for %s\n", endpoint.c_str());
+     }
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+@@ -1333,6 +1357,7 @@ public:
+     bool init_tensor(const rpc_msg_init_tensor_req & request);
+     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
+     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
++    bool sj_supports_op(const std::vector<uint8_t> & input, rpc_msg_sj_supports_op_rsp & response); // ★Sovereign S16.819
+ 
+     struct stored_graph {
+         std::vector<uint8_t>   buffer;
+@@ -1368,6 +1393,81 @@ private:
+     std::vector<comm_state> comm_states;
+ };
+ 
++// ★Sovereign S16.819: rebuild the op and its sources from their descriptions (no data, no buffers - a backend
++// decides support from types, shapes, strides, op params and names) and ask the device.
++bool rpc_server::sj_supports_op(const std::vector<uint8_t> & input, rpc_msg_sj_supports_op_rsp & response) {
++    response = {};
++    if (input.size() < sizeof(rpc_msg_sj_supports_op_hdr)) {
++        return false;
++    }
++    rpc_msg_sj_supports_op_hdr hdr;
++    memcpy(&hdr, input.data(), sizeof(hdr));
++    if (hdr.device >= backends.size() || hdr.n_tensors == 0 || hdr.n_tensors > 1 + GGML_MAX_SRC ||
++        input.size() != sizeof(hdr) + (size_t) hdr.n_tensors * sizeof(rpc_tensor)) {
++        GGML_LOG_ERROR("[%s] malformed request\n", __func__);
++        return false;
++    }
++    std::vector<rpc_tensor> desc(hdr.n_tensors);
++    memcpy(desc.data(), input.data() + sizeof(hdr), hdr.n_tensors * sizeof(rpc_tensor));
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * hdr.n_tensors,
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx_ptr { ggml_init(params) };
++    GGML_ASSERT(ctx_ptr != nullptr);
++    std::vector<ggml_tensor *> made(hdr.n_tensors);
++    for (uint32_t i = 0; i < hdr.n_tensors; i++) {
++        const rpc_tensor & d = desc[i];
++        if (d.type >= GGML_TYPE_COUNT || ggml_blck_size((enum ggml_type) d.type) == 0 || d.op >= GGML_OP_COUNT) {
++            GGML_LOG_ERROR("[%s] invalid tensor description\n", __func__);
++            return false;
++        }
++        ggml_tensor * t = ggml_new_tensor_4d(ctx_ptr.get(), (ggml_type) d.type, d.ne[0], d.ne[1], d.ne[2], d.ne[3]);
++        if (t == nullptr) {
++            return false;
++        }
++        for (uint32_t j = 0; j < GGML_MAX_DIMS; j++) {
++            t->nb[j] = d.nb[j];
++        }
++        t->op = (ggml_op) d.op;
++        memcpy(t->op_params, d.op_params, sizeof(t->op_params));
++        t->flags = d.flags;
++        char name[GGML_MAX_NAME];
++        memcpy(name, d.name, GGML_MAX_NAME);
++        name[GGML_MAX_NAME - 1] = '\0';
++        ggml_set_name(t, name);
++        made[i] = t;
++    }
++    for (uint32_t i = 0; i < hdr.n_tensors; i++) {
++        for (int j = 0; j < GGML_MAX_SRC; j++) {
++            if (desc[i].src[j] == 0) {
++                continue;
++            }
++            for (uint32_t m = 0; m < hdr.n_tensors; m++) {
++                if (m != i && desc[m].id == desc[i].src[j]) {
++                    made[i]->src[j] = made[m];
++                    break;
++                }
++            }
++        }
++    }
++    ggml_backend_dev_t dev = ggml_backend_get_device(backends[hdr.device]);
++    response.supported = (dev && ggml_backend_dev_supports_op(dev, made[0])) ? 1 : 0;
++    // test hook: GGML_RPC_SJ_REJECT_OPS=MUL_MAT_ID,ROPE makes this server refuse those ops, the way a phone GPU
++    // refuses what its backend cannot run - so the client side can be proven on a PC without that GPU
++    static const char * reject = getenv("GGML_RPC_SJ_REJECT_OPS");
++    if (reject && response.supported) {
++        const std::string name = ggml_op_name(made[0]->op);
++        std::string list = std::string(",") + reject + ",";
++        if (list.find("," + name + ",") != std::string::npos) {
++            response.supported = 0;
++        }
++    }
++    return true;
++}
++
+ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+     response.major = RPC_PROTO_MAJOR_VERSION;
+     response.minor = RPC_PROTO_MINOR_VERSION;
+@@ -2355,6 +2455,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+ 
+     rpc_msg_hello_rsp rsp = {};
+     server.hello(rsp);
++    rsp.padding = SJ_RPC_FEATURE_SUPPORTS_OP; // ★Sovereign S16.819: this server answers supports_op questions
+     // Advertise server transport capabilities based on client's caps
+     sock->get_caps(rsp.conn_caps);
+     if (!send_msg(sock, &rsp, sizeof(rsp))) {
+@@ -2367,6 +2468,20 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+         if (!sock->recv_data(&cmd, 1)) {
+             break;
+         }
++        if (cmd == RPC_CMD_SJ_SUPPORTS_OP) { // ★Sovereign S16.819
++            std::vector<uint8_t> input;
++            if (!recv_msg(sock, input)) {
++                break;
++            }
++            rpc_msg_sj_supports_op_rsp response;
++            if (!server.sj_supports_op(input, response)) {
++                break;
++            }
++            if (!send_msg(sock, &response, sizeof(response))) {
++                break;
++            }
++            continue;
++        }
+         if (cmd >= RPC_CMD_COUNT) {
+             // fail fast if the command is invalid
+             GGML_LOG_ERROR("Unknown command: %d\n", cmd);
+@@ -2778,11 +2893,76 @@ static ggml_backend_buffer_type_t ggml_backend_rpc_device_get_buffer_type(ggml_b
+     GGML_UNUSED(dev);
+ }
+ 
++// ★Sovereign S16.819: cache key of a supports_op question - what a backend decides on: types, op, shapes, strides,
++// op params and names (ggml-opencl picks its MoE kernels by weight names); layer numbers in names are folded
++// (blk.12 and blk.13 ask the same question), so a model costs one round trip per distinct op shape.
++static void sj_rpc_key_tensor(std::string & key, const ggml_tensor * t) {
++    char buf[256];
++    snprintf(buf, sizeof(buf), "%d:%d:%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ":%zu,%zu,%zu,%zu:",
++             (int) t->type, (int) t->op, t->ne[0], t->ne[1], t->ne[2], t->ne[3], t->nb[0], t->nb[1], t->nb[2], t->nb[3]);
++    key += buf;
++    for (const char * c = t->name; *c; ++c) {
++        key += (*c >= '0' && *c <= '9') ? '#' : *c;
++    }
++    key += ';';
++}
++
+ static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+-    GGML_UNUSED(dev);
+-    GGML_UNUSED(op);
+-    //TODO: call the remote backend and cache the results
+-    return true;
++    ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
++    auto dispatcher = get_dispatcher(ctx->endpoint);
++    if ((dispatcher->features() & SJ_RPC_FEATURE_SUPPORTS_OP) == 0) {
++        return true; // upstream server: it cannot be asked (the old behaviour)
++    }
++
++    std::string key = ctx->endpoint + "#" + std::to_string(ctx->device) + "|";
++    sj_rpc_key_tensor(key, op);
++    for (size_t i = 0; i < sizeof(op->op_params); i++) {
++        char h[3];
++        snprintf(h, sizeof(h), "%02x", ((const uint8_t *) op->op_params)[i]);
++        key += h;
++    }
++    key += '|';
++    uint32_t n_tensors = 1;
++    for (int i = 0; i < GGML_MAX_SRC; i++) {
++        if (op->src[i]) {
++            sj_rpc_key_tensor(key, op->src[i]);
++            n_tensors++;
++        } else {
++            key += "-;";
++        }
++    }
++
++    static std::mutex cache_mutex;
++    static std::unordered_map<std::string, bool> cache;
++    {
++        std::lock_guard<std::mutex> lock(cache_mutex);
++        auto it = cache.find(key);
++        if (it != cache.end()) {
++            return it->second;
++        }
++    }
++
++    const size_t size = sizeof(rpc_msg_sj_supports_op_hdr) + n_tensors * sizeof(rpc_tensor);
++    auto buf = std::make_shared<std::vector<uint8_t>>(size);
++    rpc_msg_sj_supports_op_hdr hdr = { ctx->device, n_tensors };
++    memcpy(buf->data(), &hdr, sizeof(hdr));
++    rpc_tensor * out = (rpc_tensor *) (buf->data() + sizeof(hdr));
++    out[0] = serialize_tensor(op);
++    uint32_t k = 1;
++    for (int i = 0; i < GGML_MAX_SRC; i++) {
++        if (op->src[i]) {
++            out[k++] = serialize_tensor(op->src[i]);
++        }
++    }
++    rpc_msg_sj_supports_op_rsp response = {};
++    dispatcher->send((rpc_cmd) RPC_CMD_SJ_SUPPORTS_OP, std::shared_ptr<const void>(buf, buf->data()), size,
++                     &response, sizeof(response));
++    const bool supported = response.supported != 0;
++    {
++        std::lock_guard<std::mutex> lock(cache_mutex);
++        cache[key] = supported;
++    }
++    return supported;
+ }
+ 
+ static bool ggml_backend_rpc_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
+diff --git a/tests/test-backend-ops.cpp b/tests/test-backend-ops.cpp
+index 4e3c694..35b47d4 100644
+--- a/tests/test-backend-ops.cpp
++++ b/tests/test-backend-ops.cpp
+@@ -51,6 +51,49 @@
+ #   define N_THREADS std::thread::hardware_concurrency()
+ #endif
+ 
++// ★Sovereign S16.819 ----------------------------------------------------------------------------------------
++// Weights must survive the backend's upload/download round trip byte for byte. A backend that repacks tensors
++// on upload and restores them on download can otherwise hide a broken upload: the CPU reference is built from
++// the downloaded bytes, so both sides would compute with the same corrupted weights and the compare would pass.
++static thread_local int sj_roundtrip_failures = 0;
++static void sj_check_roundtrip(ggml_tensor * t, const void * src, size_t n) {
++    if (t->buffer == nullptr || ggml_backend_buffer_is_host(t->buffer) || n == 0) {
++        return;
++    }
++    std::vector<uint8_t> back(n);
++    ggml_backend_tensor_get(t, back.data(), 0, n);
++    if (memcmp(back.data(), src, n) != 0) {
++        size_t i = 0;
++        while (i < n && back[i] == ((const uint8_t *) src)[i]) {
++            i++;
++        }
++        printf("[ROUNDTRIP] %s: the device returned other bytes than were uploaded (first at %zu of %zu) ",
++               ggml_type_name(t->type), i, n);
++        sj_roundtrip_failures++;
++    }
++}
++
++// ★Sovereign S16.819: SJ_RPC_SERVER=host:port adds that RPC server's devices (RPC0, RPC1, ...) to the run, so
++// a remote device - a phone's GPU behind its RPC worker - can be checked from here against the local CPU.
++static void sj_add_rpc_server_from_env() {
++    const char * ep = getenv("SJ_RPC_SERVER");
++    if (ep == nullptr || ep[0] == '\0') {
++        return;
++    }
++    ggml_backend_reg_t rpc = ggml_backend_reg_by_name("RPC");
++    if (rpc == nullptr) {
++        printf("SJ_RPC_SERVER: the RPC backend is not loaded\n");
++        return;
++    }
++    typedef ggml_backend_reg_t (*add_server_t)(const char * endpoint);
++    auto add = (add_server_t) ggml_backend_reg_get_proc_address(rpc, "ggml_backend_rpc_add_server");
++    if (add == nullptr) {
++        printf("SJ_RPC_SERVER: ggml_backend_rpc_add_server not found\n");
++        return;
++    }
++    ggml_backend_register(add(ep));
++}
++
+ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
+     if (ggml_is_empty(tensor)) {
+         return;
+@@ -88,6 +131,7 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+ 
+     if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
+         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
++        sj_check_roundtrip(tensor, data.data(), nels * sizeof(float));
+     } else if (ggml_is_quantized(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
+         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
+ 
+@@ -134,6 +178,7 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
+             }
+         }
+         ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
++        sj_check_roundtrip(tensor, dataq.data(), dataq.size());
+     } else if (tensor->type == GGML_TYPE_I8 || tensor->type == GGML_TYPE_I16) {
+         // This is going to create some weird integers though.
+         ggml_backend_tensor_set(tensor, data.data(), 0, nels * ggml_type_size(tensor->type));
+@@ -1470,6 +1515,7 @@ struct test_case {
+         }
+ 
+         // randomize tensors
++        const int sj_roundtrip_before = sj_roundtrip_failures;
+         initialize_tensors(ctx.get());
+         if (ctx_weights) {
+             initialize_tensors(ctx_weights.get());
+@@ -1559,8 +1605,10 @@ struct test_case {
+                                                                fused_nodes_to_verify.size());
+ 
+         // Create test result
+-        bool        test_passed = ud.ok && cmp_ok;
+-        std::string error_msg   = test_passed ? "" : (!cmp_ok ? "compare failed" : "test failed");
++        // ★Sovereign S16.819: a tensor that did not survive the upload/download round trip fails the test
++        bool        test_passed = ud.ok && cmp_ok && sj_roundtrip_failures == sj_roundtrip_before;
++        std::string error_msg   = test_passed ? "" : (sj_roundtrip_failures != sj_roundtrip_before ? "roundtrip failed" :
++                                                     !cmp_ok ? "compare failed" : "test failed");
+         test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test", supported, test_passed,
+                            error_msg);
+ 
+@@ -9012,6 +9060,12 @@ struct test_generic_op : public test_case {
+                 source_tensors[i] = ggml_new_tensor_4d(ctx, src.type, src.ne[0], src.ne[1], src.ne[2], src.ne[3]);
+             }
+         }
++        // ★Sovereign S16.819: the file does not carry source names, but backends pick kernels by them (ggml-opencl
++        // runs its MoE kernels only for weights named like the model's experts, "blk.N.ffn_*_exps.weight").
++        // Name the expert weights of a MUL_MAT_ID the way the model does, so the check takes the model's path.
++        if (op == GGML_OP_MUL_MAT_ID && source_count > 0) {
++            ggml_set_name(source_tensors[0], "blk.0.ffn_moe_exps.weight");
++        }
+ 
+         // Ops with an inplace flag create a view of src[0] as their output.
+         bool inplace = false;
+@@ -12989,6 +13043,7 @@ int main(int argc, char ** argv) {
+ 
+     // load and enumerate backends
+     ggml_backend_load_all();
++    sj_add_rpc_server_from_env(); // ★Sovereign S16.819
+ 
+     // Create printer for output format
+     std::unique_ptr<printer> output_printer = create_printer(output_format);

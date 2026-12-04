@@ -1,0 +1,50 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 24ff014..5301d44 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1344,6 +1344,18 @@ inline std::string read_file(const std::string &path) {
+ // when the compiler returns CL_OUT_OF_HOST_MEMORY/CL_OUT_OF_RESOURCES (seen with DK>=256/512)
+ // for FA programs, do clFinish the queue to free up resources, then rebuild (up to 3x)
+ // if retry_queue is provided
++// ★Sovereign 0005 (21.10, measured on the phone): the Q4_K expert kernels as upstream (SJ_Q4K_V 0) compute wrong on
++// Adreno 750 (ERR 0.97) - its compiler breaks get_scale_min_k4's writes through a uchar* into private memory; variant 1
++// (scale/min returned by value) and 2 are right on 1 and 512 tokens, same as the q5_0 experts. Default 1 - the smallest
++// change that removes the proven cause; GGML_OPENCL_SJ_Q4K_V=0|2 still chooses (digits only).
++static int sj_q4k_variant() {
++    static const int v = [] {
++        const char * e = getenv("GGML_OPENCL_SJ_Q4K_V");
++        return (e && e[0] >= '0' && e[0] <= '9') ? (e[0] - '0') : 1;
++    }();
++    return v;
++}
++
+ static cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag = nullptr, cl_command_queue retry_queue = nullptr) {
+     if (tag) { GGML_LOG_INFO("ggml_opencl: compiling %s\n", tag); }
+     cl_program p;
+@@ -4546,13 +4558,8 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+     std::string CL_moe_compile_opts = std::string("-cl-std=") + opencl_c_std +
+             " -cl-mad-enable "
+             " -cl-fast-relaxed-math";
+-    // ★Sovereign 0004: which Q4_K expert-kernel variant to build (gemv/gemm_moe_q4_k_f32_ns.cl, SJ_Q4K_V) - the phone's
+-    // own check picks the one its compiler computes right, with no new build. Digits only; default 0 (as upstream).
+-    {
+-        const char * v = getenv("GGML_OPENCL_SJ_Q4K_V");
+-        int n = (v && v[0] >= '0' && v[0] <= '9') ? (v[0] - '0') : 0;
+-        CL_moe_compile_opts += " -DSJ_Q4K_V=" + std::to_string(n);
+-    }
++    // ★Sovereign 0004/0005: which Q4_K expert-kernel variant to build (gemv/gemm_moe_q4_k_f32_ns.cl, SJ_Q4K_V).
++    CL_moe_compile_opts += " -DSJ_Q4K_V=" + std::to_string(sj_q4k_variant());
+ 
+     // gemv_moe_q4_1_f32_ns
+     {
+@@ -8651,7 +8658,9 @@ inline bool use_adreno_moe_kernels(const ggml_backend_opencl_context *backend_ct
+     // So on A7x Q4_K experts stay on the CPU by default (no Q4_K mul_mat_id kernel otherwise - the scheduler gives them
+     // to the CPU, computed right) while the q5_0 ones run here; GGML_OPENCL_ADRENO_MOE=1 or GGML_OPENCL_ADRENO_MOE_Q4K=1
+     // turns them on for the check of the SJ_Q4K_V variants.
+-    if (moe_env < 0 && tensor->type == GGML_TYPE_Q4_K && backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
++    // ★Sovereign 0005: with variant 1/2 (default 1) Q4_K experts are right on A7x - they run here like q5_0; only the
++    // upstream variant 0 keeps them on the CPU by default.
++    if (moe_env < 0 && sj_q4k_variant() == 0 && tensor->type == GGML_TYPE_Q4_K && backend_ctx && backend_ctx->adreno_gen == ADRENO_GPU_GEN::A7X) {
+         static const bool q4k_on = [] { const char * e = getenv("GGML_OPENCL_ADRENO_MOE_Q4K"); return e && e[0] == '1'; }();
+         if (!q4k_on) {
+             return false;

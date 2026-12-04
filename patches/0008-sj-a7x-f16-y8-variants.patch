@@ -1,0 +1,242 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 7ed9367..2e03534 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -892,6 +892,8 @@ struct ggml_backend_opencl_context {
+     cl_kernel kernel_mul_mat_f16_f32_l4_x8_gqa_r4_img = nullptr;
+     cl_kernel kernel_mul_mat_f16_f32_l4_x8_gqa_r2_dk256_img = nullptr;
+     cl_kernel kernel_mul_mat_f16_f32_l4_y8 = nullptr;
++    cl_kernel kernel_mul_mat_f16_f32_l4_y8_sj = nullptr;   // Sovereign 0008
++    cl_kernel kernel_mul_mat_f16_f32_l4_y8_rows = nullptr; // Sovereign 0008
+     cl_kernel kernel_mul_mat_f16_f32_l4_y8_gqa = nullptr;
+     cl_kernel kernel_mul_mat_f16_f32_l4_y8_gqa_img = nullptr;
+     cl_kernel kernel_mul_mat_f16_f32_tiled;
+@@ -1377,6 +1379,16 @@ static size_t sj_q4k_nsg_cap() {
+     return cap;
+ }
+ 
++// ★Sovereign 0008: F16 decode rows longer than 256 (kq/kqv) - which multi-output kernel: 0 upstream y8 (private
++// arrays; inexact on Adreno 7xx), 1 y8 with named sums, 2 rows in turn like x8. The body's own GPU check picks it.
++static int sj_f16_y8_variant() {
++    static const int v = [] {
++        const char * e = getenv("GGML_OPENCL_SJ_F16_Y8");
++        return (e && e[0] >= '0' && e[0] <= '9') ? (e[0] - '0') : 0;
++    }();
++    return v;
++}
++
+ static int sj_q4k_variant() {
+     static const int v = [] {
+         const char * e = getenv("GGML_OPENCL_SJ_Q4K_V");
+@@ -2450,6 +2462,16 @@ static void load_cl_kernels(ggml_backend_opencl_context *backend_ctx) {
+             clCreateKernel(backend_ctx->program_mul_mv_f16_f32_l4, "kernel_mul_mat_f16_f32_l4_y8", &err_y8);
+         if (err_y8 != CL_SUCCESS) { backend_ctx->kernel_mul_mat_f16_f32_l4_y8 = nullptr; }
+ 
++        cl_int err_y8sj = CL_SUCCESS;
++        backend_ctx->kernel_mul_mat_f16_f32_l4_y8_sj =
++            clCreateKernel(backend_ctx->program_mul_mv_f16_f32_l4, "kernel_mul_mat_f16_f32_l4_y8_sj", &err_y8sj);
++        if (err_y8sj != CL_SUCCESS) { backend_ctx->kernel_mul_mat_f16_f32_l4_y8_sj = nullptr; }
++
++        cl_int err_y8rows = CL_SUCCESS;
++        backend_ctx->kernel_mul_mat_f16_f32_l4_y8_rows =
++            clCreateKernel(backend_ctx->program_mul_mv_f16_f32_l4, "kernel_mul_mat_f16_f32_l4_y8_rows", &err_y8rows);
++        if (err_y8rows != CL_SUCCESS) { backend_ctx->kernel_mul_mat_f16_f32_l4_y8_rows = nullptr; }
++
+         cl_int err_y8g = CL_SUCCESS;
+         backend_ctx->kernel_mul_mat_f16_f32_l4_y8_gqa =
+             clCreateKernel(backend_ctx->program_mul_mv_f16_f32_l4, "kernel_mul_mat_f16_f32_l4_y8_gqa", &err_y8g);
+@@ -24831,6 +24853,14 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+                         backend_ctx->kernel_mul_mat_f16_f32_l4_y8_gqa != nullptr) {
+                         kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_y8_gqa;
+                         nrows = 1;
++                    } else if (can_multi_out && sj_f16_y8_variant() == 1 &&
++                        backend_ctx->kernel_mul_mat_f16_f32_l4_y8_sj != nullptr) {
++                        kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_y8_sj;
++                        nrows = 1;
++                    } else if (can_multi_out && sj_f16_y8_variant() == 2 &&
++                        backend_ctx->kernel_mul_mat_f16_f32_l4_y8_rows != nullptr) {
++                        kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_y8_rows;
++                        nrows = 1;
+                     } else if (can_multi_out &&
+                         backend_ctx->kernel_mul_mat_f16_f32_l4_y8 != nullptr) {
+                         kernel = backend_ctx->kernel_mul_mat_f16_f32_l4_y8;
+@@ -25723,7 +25753,9 @@ static void ggml_cl_mul_mat(ggml_backend_t backend, const ggml_tensor * src0, co
+         backend_ctx->enqueue_ndrange_kernel(kernel, 3, global_work_size, local_work_size, dst);
+     } else if (kernel == backend_ctx->kernel_mul_mat_f16_f32_l4_x8 ||
+                kernel == backend_ctx->kernel_mul_mat_f16_f32_l4_x8_pair ||
+-               kernel == backend_ctx->kernel_mul_mat_f16_f32_l4_y8) {
++               kernel == backend_ctx->kernel_mul_mat_f16_f32_l4_y8 ||
++               kernel == backend_ctx->kernel_mul_mat_f16_f32_l4_y8_sj ||
++               kernel == backend_ctx->kernel_mul_mat_f16_f32_l4_y8_rows) {
+         // multi-output decode variants: each WG processes 8 outputs along ne01, ne11 == 1
+         const int64_t n_wg_x = ne01 / 8;
+         size_t global_work_size[] = {(size_t)n_wg_x*nth0, (size_t)nth1, (size_t)ne12*ne13};
+diff --git a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
+index 93160d9..62e2890 100644
+--- a/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
++++ b/ggml/src/ggml-opencl/kernels/mul_mv_f16_f32_l4.cl
+@@ -548,6 +548,164 @@ kernel void kernel_mul_mat_f16_f32_l4_y8(
+     }
+ }
+ 
++// SJ (Sovereign Jarvis, S16.1004): y8 without private arrays. On Adreno 7xx (compiler E031) the upstream y8
++// (sum[8] + x4_o[8] in private memory) is inexact for rows longer than 256 (kq/kqv: NMSE ~0.1 against 5e-4),
++// while x8 (no private arrays) is exact; writes into private memory are a proven E031 defect on this device.
++// Variant 1: eight named sums, row addresses as byte offsets. Variant 2: rows in turn, like x8, Q from global.
++#define SJ_DOT4(k4, q) (convert_float((k4).s0) * (q).s0 + convert_float((k4).s1) * (q).s1 \
++                      + convert_float((k4).s2) * (q).s2 + convert_float((k4).s3) * (q).s3)
++
++#ifdef ADRENO_GPU
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_mul_mat_f16_f32_l4_y8_sj(
++        global char * src0,
++        ulong offset0,
++        global char * src1,
++        ulong offset1,
++        global float * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int ne10,
++        int ne11,
++        int ne12,
++        ulong nb10,
++        ulong nb11,
++        ulong nb12,
++        ulong nb13,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3
++) {
++    src0 = (global char *)((global char *)src0 + offset0);
++    src1 = (global char *)((global char *)src1 + offset1);
++    dst  = (global float*)((global char *)dst  + offsetd);
++
++    const int sgs_lid = get_sub_group_local_id();
++    const int sgs_sz  = get_max_sub_group_size();
++
++    const int r0_base = get_group_id(0) * N_OUTS_PER_WG;
++    const int im      = get_group_id(2);
++
++    const int i12 = im % ne12;
++    const int i13 = im / ne12;
++
++    global float4 * y4 = (global float4 *)(src1 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
++    // rows past ne01 read the last row (never written); the host keeps ne01 % 8 == 0
++    const int rl = ne01 - 1;
++    global char * xb = src0 + (ulong)(i12 / r2) * nb02 + (ulong)(i13 / r3) * nb03;
++    global half4 * x0 = (global half4 *)(xb + (ulong)min(r0_base + 0, rl) * nb01);
++    global half4 * x1 = (global half4 *)(xb + (ulong)min(r0_base + 1, rl) * nb01);
++    global half4 * x2 = (global half4 *)(xb + (ulong)min(r0_base + 2, rl) * nb01);
++    global half4 * x3 = (global half4 *)(xb + (ulong)min(r0_base + 3, rl) * nb01);
++    global half4 * x4 = (global half4 *)(xb + (ulong)min(r0_base + 4, rl) * nb01);
++    global half4 * x5 = (global half4 *)(xb + (ulong)min(r0_base + 5, rl) * nb01);
++    global half4 * x6 = (global half4 *)(xb + (ulong)min(r0_base + 6, rl) * nb01);
++    global half4 * x7 = (global half4 *)(xb + (ulong)min(r0_base + 7, rl) * nb01);
++
++    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
++    for (int i = sgs_lid; i < ne00 / 4; i += sgs_sz) {
++        const float4 q = y4[i];
++        s0 += SJ_DOT4(x0[i], q);
++        s1 += SJ_DOT4(x1[i], q);
++        s2 += SJ_DOT4(x2[i], q);
++        s3 += SJ_DOT4(x3[i], q);
++        s4 += SJ_DOT4(x4[i], q);
++        s5 += SJ_DOT4(x5[i], q);
++        s6 += SJ_DOT4(x6[i], q);
++        s7 += SJ_DOT4(x7[i], q);
++    }
++
++    const float t0 = sub_group_reduce_add(s0);
++    const float t1 = sub_group_reduce_add(s1);
++    const float t2 = sub_group_reduce_add(s2);
++    const float t3 = sub_group_reduce_add(s3);
++    const float t4 = sub_group_reduce_add(s4);
++    const float t5 = sub_group_reduce_add(s5);
++    const float t6 = sub_group_reduce_add(s6);
++    const float t7 = sub_group_reduce_add(s7);
++    if (sgs_lid == 0) {
++        global float * d = dst + im * ne1 * ne0 + r0_base;
++        if (r0_base + 0 < ne01) d[0] = t0;
++        if (r0_base + 1 < ne01) d[1] = t1;
++        if (r0_base + 2 < ne01) d[2] = t2;
++        if (r0_base + 3 < ne01) d[3] = t3;
++        if (r0_base + 4 < ne01) d[4] = t4;
++        if (r0_base + 5 < ne01) d[5] = t5;
++        if (r0_base + 6 < ne01) d[6] = t6;
++        if (r0_base + 7 < ne01) d[7] = t7;
++    }
++}
++
++#ifdef ADRENO_GPU
++REQD_SUBGROUP_SIZE_64
++#endif
++kernel void kernel_mul_mat_f16_f32_l4_y8_rows(
++        global char * src0,
++        ulong offset0,
++        global char * src1,
++        ulong offset1,
++        global float * dst,
++        ulong offsetd,
++        int ne00,
++        int ne01,
++        int ne02,
++        ulong nb00,
++        ulong nb01,
++        ulong nb02,
++        ulong nb03,
++        int ne10,
++        int ne11,
++        int ne12,
++        ulong nb10,
++        ulong nb11,
++        ulong nb12,
++        ulong nb13,
++        int ne0,
++        int ne1,
++        int r2,
++        int r3
++) {
++    src0 = (global char *)((global char *)src0 + offset0);
++    src1 = (global char *)((global char *)src1 + offset1);
++    dst  = (global float*)((global char *)dst  + offsetd);
++
++    const int sgs_lid = get_sub_group_local_id();
++    const int sgs_sz  = get_max_sub_group_size();
++
++    const int r0_base = get_group_id(0) * N_OUTS_PER_WG;
++    const int im      = get_group_id(2);
++
++    const int i12 = im % ne12;
++    const int i13 = im / ne12;
++
++    global float4 * y4 = (global float4 *)(src1 + (ulong)i12 * nb12 + (ulong)i13 * nb13);
++
++    for (int dr = 0; dr < N_OUTS_PER_WG; ++dr) {
++        const int r0 = r0_base + dr;
++        if (r0 >= ne01) return;
++
++        global half4 * x4 = (global half4 *)(src0 + (ulong)r0 * nb01 + (ulong)(i12 / r2) * nb02 + (ulong)(i13 / r3) * nb03);
++
++        float sumf = 0.0f;
++        for (int i = sgs_lid; i < ne00 / 4; i += sgs_sz) {
++            sumf += SJ_DOT4(x4[i], y4[i]);
++        }
++
++        const float all_sum = sub_group_reduce_add(sumf);
++        if (sgs_lid == 0) {
++            dst[im * ne1 * ne0 + r0] = all_sum;
++        }
++    }
++}
++
+ #define N_OUTS_PAIR  8
+ #define N_PAIRS_PAIR (N_OUTS_PAIR / 2)
+ 

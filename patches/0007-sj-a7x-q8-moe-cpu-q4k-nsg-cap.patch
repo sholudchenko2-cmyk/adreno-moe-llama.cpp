@@ -1,0 +1,51 @@
+diff --git a/ggml/src/ggml-opencl/ggml-opencl.cpp b/ggml/src/ggml-opencl/ggml-opencl.cpp
+index 55ae2d6..225fcc4 100644
+--- a/ggml/src/ggml-opencl/ggml-opencl.cpp
++++ b/ggml/src/ggml-opencl/ggml-opencl.cpp
+@@ -1358,6 +1358,25 @@ static bool sj_constfold_fix(const ggml_backend_opencl_context * ctx) {
+     return on && ctx && ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
+ }
+ 
++// ★Sovereign 0007 (21.10, measured on the phone, full list perf): Adreno 7xx has no expert kernel of its own for Q8_0,
++// the general MUL_MAT_ID one is slower there than the phone's CPU (1 token 884 vs 503 us, 512 tokens 401 vs 179 ms - the
++// heaviest op of reading). So on A7x Q8_0 experts go to the CPU; GGML_OPENCL_SJ_Q8_MOE_GPU=1 keeps them here.
++static bool sj_q8_moe_to_cpu(const ggml_backend_opencl_context * ctx) {
++    static const bool gpu = [] { const char * e = getenv("GGML_OPENCL_SJ_Q8_MOE_GPU"); return e && e[0] == '1'; }();
++    return !gpu && ctx && ctx->adreno_gen == ADRENO_GPU_GEN::A7X;
++}
++
++// ★Sovereign 0007: cap of the "wide" Q4_K decode K-split (subgroups along Y), GGML_OPENCL_SJ_Q4K_NSG=2..16, 0 = none.
++// On Adreno 750 the 16-subgroup (1024-thread) group computes inf and kills the process while 4 is right; the suspicion
++// is a 128-lane subgroup at that group size. A cap of 8 lets the phone's own check tell, without a new build.
++static size_t sj_q4k_nsg_cap() {
++    static const size_t cap = [] {
++        const char * e = getenv("GGML_OPENCL_SJ_Q4K_NSG");
++        return (size_t) ((e && e[0] >= '0' && e[0] <= '9') ? atoi(e) : 0);
++    }();
++    return cap;
++}
++
+ static int sj_q4k_variant() {
+     static const int v = [] {
+         const char * e = getenv("GGML_OPENCL_SJ_Q4K_V");
+@@ -9207,6 +9226,10 @@ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_te
+             }
+             return false;
+         case GGML_OP_MUL_MAT_ID:
++            // ★Sovereign 0007: Q8_0 experts are faster on the phone's CPU than here (see sj_q8_moe_to_cpu)
++            if (op->src[0]->type == GGML_TYPE_Q8_0 && sj_q8_moe_to_cpu(backend_ctx)) {
++                return false;
++            }
+             if (op->src[0]->type == GGML_TYPE_Q4_0 ||
+                 op->src[0]->type == GGML_TYPE_Q8_0 ||
+                 op->src[0]->type == GGML_TYPE_MXFP4) {
+@@ -21887,6 +21910,9 @@ static void ggml_cl_mul_mat_q4_k_f32_adreno(ggml_backend_t backend, const ggml_t
+         if (splitk_wide) {
+             const size_t maxwg = backend_ctx->get_kernel_workgroup_size(kernel);
+             while (nsg_y > 4 && 64 * nsg_y > maxwg) { nsg_y >>= 1; }
++            // ★Sovereign 0007: optional cap (GGML_OPENCL_SJ_Q4K_NSG) - see sj_q4k_nsg_cap
++            const size_t cap = sj_q4k_nsg_cap();
++            while (cap >= 2 && nsg_y > 4 && nsg_y > cap) { nsg_y >>= 1; }
+         }
+         size_t local_work_size[3] = {64, nsg_y, 1};
+         size_t global_work_size[3] = {(size_t)CEIL_DIV(use_tiled ? ne01 : (use_q4k_o4 ? ne01/4 : ne01/2), 64)*64, nsg_y, 1};
